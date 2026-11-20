@@ -8,6 +8,7 @@
 #include <tuple>
 #include <utility>
 
+#include <ptx_frontend/base/ptx_special_register.hpp>
 #include <ptx_frontend/lexer/ptx_lexer.hpp>
 #include <ptx_frontend/resolved_ir/ptx_resolved_ir_checker_support.hpp>
 
@@ -376,11 +377,27 @@ std::optional<InstructionCompletion> instructionCompletionAt(
                                    operands->kind == OperandSymbolKind::Register;
       const bool operand_name = identifier || register_prefix;
       if (operand_name && operands->acceptsIdentifier() &&
-          !before(token.range.end, cursor) && lexer.peek().kind != TokenKind::Colon) {
-        const auto length = static_cast<std::size_t>(
-            cursor.column - token.range.start.column);
-        return SymbolCompletion{operands->kind, operands->instruction,
-                                token.text.substr(0, length), token.range};
+          token.range.start.line == cursor.line) {
+        auto range = token.range;
+        std::optional<SourceRange> special_register_range;
+        const auto& next = lexer.peek();
+        if (operands->kind == OperandSymbolKind::Register &&
+            token.text.starts_with('%') &&
+            next.range.start == range.end && isModifierFragment(next.kind)) {
+          // A full special-register completion replaces a stale selector as well.
+          special_register_range = SourceRange{range.start, next.range.end};
+          if (const auto reg = ptx_frontend::base::lookup(token.text);
+              reg && reg->vector_width > 1) {
+            range = *special_register_range;
+          }
+        }
+        if (!before(range.end, cursor) && next.kind != TokenKind::Colon) {
+          const auto start = static_cast<std::size_t>(range.start.column - 1);
+          const auto length = static_cast<std::size_t>(cursor.column - range.start.column);
+          return SymbolCompletion{operands->kind, operands->instruction,
+                                  std::string(cursor_line.substr(start, length)), range,
+                                  special_register_range};
+        }
       }
       if (token.kind == TokenKind::Semicolon && token.range.start == cursor) {
         if (auto empty = operands->emptyOperandAt(cursor)) {

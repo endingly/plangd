@@ -15,10 +15,19 @@ struct CstFile;
 
 namespace plangd {
 
-enum class SemanticKind : lsp::Uint { Opcode, Modifier, Register, Label, Function, Data };
+enum class SemanticKind : lsp::Uint {
+  Keyword,
+  Type,
+  Variable,
+  Label,
+  Function,
+  Number,
+  String,
+  Macro,
+};
 
 inline constexpr std::array semantic_token_types{
-    "keyword", "modifier", "register", "label", "function", "variable"};
+    "keyword", "type", "variable", "label", "function", "number", "string", "macro"};
 
 struct SemanticOccurrence {
   ptx_frontend::SourceRange range;

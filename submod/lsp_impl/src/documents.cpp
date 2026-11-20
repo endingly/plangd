@@ -810,12 +810,10 @@ lsp::TextDocumentCompletionResult completeInstruction(const Document& document,
   }
 
   lsp::Array<lsp::CompletionItem> items;
+  const auto* target = completionTargetAt(document.completion_targets, *source);
   if (const auto* symbol = std::get_if<SymbolCompletion>(&*context)) {
     const auto& table = document.symbols;
-    if (!table) {
-      return nullptr;
-    }
-    const auto candidates = completeSymbols(*table, *symbol);
+    const auto candidates = table ? completeSymbols(*table, *symbol) : SymbolCandidates{};
     const auto range = toLspRange(document, symbol->range);
     const auto kind = symbol->kind == OperandSymbolKind::Register
                           ? lsp::CompletionItemKind::Variable
@@ -824,6 +822,16 @@ lsp::TextDocumentCompletionResult completeInstruction(const Document& document,
       auto item = completionItem(candidate.spelling, range, kind);
       item.detail = describeSymbol(*candidate.declaration);
       items.push_back(std::move(item));
+    }
+    if (symbol->kind == OperandSymbolKind::Register) {
+      const auto special_range =
+          toLspRange(document, symbol->special_register_range.value_or(symbol->range));
+      for (const auto& candidate : completeSpecialRegisters(symbol->prefix, target)) {
+        auto item = completionItem(candidate.spelling, special_range, kind);
+        item.detail = std::string(candidate.declaration);
+        items.push_back(std::move(item));
+      }
+      std::ranges::sort(items, {}, &lsp::CompletionItem::label);
     }
     if (candidates.incomplete) {
       return lsp::CompletionList{.isIncomplete = true, .items = std::move(items)};
@@ -834,7 +842,6 @@ lsp::TextDocumentCompletionResult completeInstruction(const Document& document,
     return items;
   }
 
-  const auto* target = completionTargetAt(document.completion_targets, *source);
   if (const auto* modifier = std::get_if<ModifierCompletion>(&*context)) {
     for (const auto& candidate : modifierCandidates(*modifier, line, target)) {
       items.push_back(completionItem(candidate.spelling,

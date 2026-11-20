@@ -388,8 +388,8 @@ def check_editor_features(executable, initialize, shutdown):
         ".func helper(.reg .u32 value) {",
         "  ret;",
         "}",
-        "/* 中文🚀 */ .entry kernel() {",
-        "  .reg .u32 %r<3>;",
+        "/* 中文🚀 */ .visible .entry kernel() {",
+        "  .reg .u32 %r<4>;",
         "  .reg .pred %p;",
         "  .reg .u64 %ptr;",
         "  /* 中文🚀 */ ld.global.u32 %r0, [count];",
@@ -410,6 +410,14 @@ def check_editor_features(executable, initialize, shutdown):
         "}",
         ".alias alias_helper, helper;",
         ".entry aliased() { call alias_helper, (1); ret; }",
+        '.file 1 "source.cu"',
+        ".global .u32 bits = 0x10;",
+        ".global .u32 mask = 0b10;",
+        ".global .f32 single = 0f3F800000;",
+        ".global .f64 double_value = 0d3FF0000000000000;",
+        ".global .f32 fraction = 1.5;",
+        ".global .u32 warp = WARP_SZ;",
+        ".entry editing() { mov.u32 %unbound, -9; ret; }",
     ]
 
     def span(line, spelling):
@@ -512,13 +520,26 @@ def check_editor_features(executable, initialize, shutdown):
         tokens[line, column, length] = legend["tokenTypes"][kind]
         previous_end = column + length
     for line, spelling, kind in [
+        (0, ".version", "keyword"), (0, "8.0", "number"),
+        (1, ".target", "keyword"), (2, ".address_size", "keyword"),
+        (3, ".global", "keyword"), (3, ".u32", "type"),
         (3, "count", "variable"), (4, "bias", "variable"),
+        (4, ".const", "keyword"), (4, "7", "number"),
+        (6, ".extern", "keyword"), (6, ".func", "keyword"),
         (5, "helper", "function"), (11, "helper", "function"),
-        (14, "kernel", "function"), (15, "%r", "register"),
-        (18, "ld", "keyword"), (18, ".global", "modifier"), (18, ".u32", "modifier"),
-        (18, "%r0", "register"), (18, "count", "variable"),
-        (19, "bias", "variable"), (21, "%tid", "register"),
-        (22, "done", "label"), (27, "helper", "function"), (31, "done", "label"),
+        (14, ".visible", "keyword"), (14, ".entry", "keyword"),
+        (14, "kernel", "function"), (15, ".reg", "keyword"),
+        (15, "%r", "variable"), (15, "4", "number"),
+        (18, "ld", "keyword"), (18, ".global", "keyword"), (18, ".u32", "type"),
+        (18, "%r0", "variable"), (18, "count", "variable"),
+        (19, "bias", "variable"), (21, "%tid", "variable"),
+        (22, "%p", "variable"), (22, "done", "label"),
+        (27, ".uni", "keyword"), (27, "helper", "function"), (31, "done", "label"),
+        (34, ".alias", "keyword"), (35, "1", "number"), (36, '"source.cu"', "string"),
+        (37, "0x10", "number"), (38, "0b10", "number"),
+        (39, "0f3F800000", "number"), (40, "0d3FF0000000000000", "number"),
+        (41, "1.5", "number"), (42, "WARP_SZ", "macro"),
+        (43, "%unbound", "variable"), (43, "9", "number"),
     ]:
         column = span(line, spelling)["start"]["character"]
         assert tokens.get((line, column, len(spelling))) == kind, (line, spelling, tokens)
@@ -1092,6 +1113,10 @@ def check_symbol_completion(executable, initialize, shutdown):
         if incomplete:
             assert result["isIncomplete"] is True, (request_id, result)
             result = result["items"]
+        if "%r0" in declarations and cases[request_id - 100][1] in ("", "%"):
+            assert {"%r0", "%tid.x"} <= {item["label"] for item in result}, result
+        # Built-ins share the register list. This test checks the scoped declarations.
+        result = [item for item in result if not item["detail"].startswith(".sreg ")]
         assert [item["label"] for item in result] == sorted(declarations), (request_id, result)
         for item in result:
             label = item["label"]
@@ -1099,6 +1124,81 @@ def check_symbol_completion(executable, initialize, shutdown):
             assert item["kind"] == (18 if detail.endswith(":") else 6), item
             assert item["detail"] == detail, item
             assert item["textEdit"] == {"range": edit_range, "newText": label}, item
+
+
+def check_special_register_completion(executable, initialize, shutdown):
+    """Check predefined register spellings, target filtering and whole-operand edits."""
+    uri = "file:///tmp/plangd-special-registers.ptx"
+    header = ".version 8.0\r\n.target sm_90\r\n.address_size 64\r\n"
+    kernel = ".entry demo() {\r\n  .reg .u32 %r;\r\n"
+
+    def components(base):
+        return {f"{base}.{component}": ".u32" for component in "xyz"}
+
+    tid = components("%tid")
+    cases = [
+        (header, "  mov.u32 %r, %ti|", "%ti", {"%tid": ".v4 .u32", **tid}),
+        (header, "  /* 中文🚀 */ mov.u32 %r, %ti|d.y;", "%tid.y",
+         {"%tid": ".v4 .u32", **tid}),
+        (header, "  mov.u32 %r, %ti|.y;", "%ti.y", {"%tid": ".v4 .u32", **tid}),
+        (header, "  mov.u32 %r, %tid.|", "%tid.", tid),
+        (header, "  mov.u32 %r, %tid.|y;", "%tid.y", tid),
+        (header, "  mov.u32 %r, %tid.y|;", "%tid.y", {"%tid.y": ".u32"}),
+        (header, "  mov.u32 %r, %tid.w|;", "%tid.w", None),
+        (header, "  mov.u32 %r, %lane|", "%lane", {"%laneid": ".u32", **{
+            f"%lanemask_{suffix}": ".u32" for suffix in ("eq", "le", "lt", "ge", "gt")
+        }}),
+        (header, "  mov.u64 %r, %pm7|_64;", "%pm7_64", {"%pm7": ".u32", "%pm7_64": ".u64"}),
+        (header, "  mov.b32 %r, %envreg31|;", "%envreg31", {"%envreg31": ".b32"}),
+        (header, "  mov.b32 %r, %envreg32|;", "%envreg32", None),
+        (header, "  mov.u32 %r, %clusterid.|", "%clusterid.", components("%clusterid")),
+        (header.replace("sm_90", "sm_80"), "  mov.u32 %r, %clusterid.|", "%clusterid.", None),
+        (header.replace("8.0", "7.7"), "  mov.u32 %r, %clusterid.|", "%clusterid.", None),
+        ("", "  mov.u32 %r, %clusterid.|", "%clusterid.", components("%clusterid")),
+        (header, "  bra %ti|", "%ti", None),
+        (header, "  mov.u32 %r, %r.|", "%r.", None),
+    ]
+    messages = [*initialize, {"method": "textDocument/didOpen", "params": {
+        "textDocument": {"uri": uri, "languageId": "ptx", "version": 0, "text": header},
+    }}]
+    expected = {}
+
+    def utf16(text):
+        return len(text.encode("utf-16-le")) // 2
+
+    for request_id, (directives, marked, fragment, candidates) in enumerate(cases, start=100):
+        left, right = marked.split("|")
+        line = (directives + kernel).count("\r\n")
+        start = (left + right).index(fragment)
+        expected[request_id] = (candidates, {
+            "start": {"line": line, "character": utf16(left[:start])},
+            "end": {"line": line, "character": utf16((left + right)[:start + len(fragment)])},
+        })
+        messages.extend([
+            {"method": "textDocument/didChange", "params": {
+                "textDocument": {"uri": uri, "version": request_id},
+                "contentChanges": [{"text": directives + kernel + left + right}],
+            }},
+            {"method": "textDocument/completion", "id": request_id, "params": {
+                "textDocument": {"uri": uri},
+                "position": {"line": line, "character": utf16(left)},
+                **({"context": {"triggerKind": 2, "triggerCharacter": "."}}
+                   if left.endswith(".") else {}),
+            }},
+        ])
+    process, responses = exchange(executable, [*messages, *shutdown])
+    assert process.returncode == 0, process.stderr
+    results = {response["id"]: response for response in responses if "id" in response}
+    for request_id, (candidates, edit_range) in expected.items():
+        result = results[request_id]["result"]
+        if candidates is None:
+            assert result is None, (request_id, result)
+            continue
+        assert result == [
+            {"label": name, "kind": 6, "detail": f".sreg {candidates[name]} {name};",
+             "textEdit": {"range": edit_range, "newText": name}}
+            for name in sorted(candidates)
+        ], (request_id, result)
 
 
 def check_symbol_rename(executable, initialize, shutdown):
@@ -1334,4 +1434,5 @@ if __name__ == "__main__":
     check_symbol_references(executable, initialize, shutdown)
     check_instruction_completion(executable, initialize, shutdown)
     check_symbol_completion(executable, initialize, shutdown)
+    check_special_register_completion(executable, initialize, shutdown)
     check_symbol_rename(executable, initialize, shutdown)

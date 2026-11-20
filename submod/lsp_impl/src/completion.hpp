@@ -42,6 +42,7 @@ struct SymbolCompletion {
   ptx_frontend::SourcePos instruction;
   std::string prefix;
   ptx_frontend::SourceRange range;
+  std::optional<ptx_frontend::SourceRange> special_register_range{};
 };
 
 /// A modifier spelling from the generated table and the source it replaces.

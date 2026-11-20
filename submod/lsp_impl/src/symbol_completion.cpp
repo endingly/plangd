@@ -1,18 +1,23 @@
 #include "symbol_completion.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
 #include <utility>
 
+#include <ptx_frontend/base/ptx_special_register.hpp>
 #include <ptx_frontend/binding/ptx_symbol_table.hpp>
+#include <ptx_frontend/resolved_ir/ptx_resolved_ir_foundation.hpp>
 
 namespace plangd {
 namespace {
 
 namespace binding = ptx_frontend::binding;
+namespace base = ptx_frontend::base;
+namespace checker = ptx_frontend::resolved_ir::checker;
 using ptx_frontend::SourcePos;
 
 // Compact register groups can describe billions of members without expanding.
@@ -80,6 +85,73 @@ bool completeRegisterGroup(std::string_view name, std::uint32_t count,
   return true;
 }
 
+struct SpecialRegister {
+  std::string spelling;
+  std::string declaration;
+  base::Info info;
+};
+
+/// The SDK exposes exact lookup. Keep only spellings and family bounds here.
+const std::vector<SpecialRegister>& specialRegisterCatalog() {
+  static const auto catalog = [] {
+    constexpr std::array<std::string_view, 27> scalars{
+        "%laneid", "%warpid", "%nwarpid", "%smid", "%nsmid", "%gridid",
+        "%is_explicit_cluster", "%cluster_ctarank", "%cluster_nctarank",
+        "%lanemask_eq", "%lanemask_le", "%lanemask_lt", "%lanemask_ge",
+        "%lanemask_gt", "%clock", "%clock_hi", "%clock64", "%globaltimer",
+        "%globaltimer_lo", "%globaltimer_hi", "%reserved_smem_offset_begin",
+        "%reserved_smem_offset_end", "%reserved_smem_offset_cap",
+        "%total_smem_size", "%aggr_smem_size", "%dynamic_smem_size",
+        "%current_graph_exec",
+    };
+    constexpr std::array<std::string_view, 8> vectors{
+        "%tid", "%ntid", "%ctaid", "%nctaid", "%clusterid", "%nclusterid",
+        "%cluster_ctaid", "%cluster_nctaid",
+    };
+    std::vector<SpecialRegister> registers;
+    const auto append = [&registers](std::string spelling) {
+      const auto info = base::lookup(spelling);
+      if (!info) {
+        return;
+      }
+      const auto* type = base::find_scalar_type_metadata(info->element_type);
+      if (!type) {
+        return;
+      }
+      std::string declaration = ".sreg ";
+      if (info->vector_width > 1) {
+        declaration += ".v" + std::to_string(info->vector_width) + ' ';
+      }
+      declaration += type->source_spelling;
+      declaration += ' ' + spelling + ';';
+      registers.push_back({std::move(spelling), std::move(declaration), *info});
+    };
+    for (const auto name : scalars) {
+      append(std::string(name));
+    }
+    for (const auto name : vectors) {
+      append(std::string(name));
+      for (const auto component : std::string_view{"xyz"}) {
+        append(std::string(name) + '.' + component);
+      }
+    }
+    for (unsigned index = 0; index < 8; ++index) {
+      const auto name = "%pm" + std::to_string(index);
+      append(name);
+      append(name + "_64");
+    }
+    for (unsigned index = 0; index < 32; ++index) {
+      append("%envreg" + std::to_string(index));
+    }
+    for (unsigned index = 0; index < 2; ++index) {
+      append("%reserved_smem_offset_" + std::to_string(index));
+    }
+    std::ranges::sort(registers, {}, &SpecialRegister::spelling);
+    return registers;
+  }();
+  return catalog;
+}
+
 }  // namespace
 
 SymbolCandidates completeSymbols(const binding::SymbolTable& table,
@@ -116,9 +188,11 @@ SymbolCandidates completeSymbols(const binding::SymbolTable& table,
     }
 
     const auto append = [&](std::string spelling) {
-      // The binder owns exact and compact-name shadowing in parent scopes.
+      // Follow the binder's lexical shadowing and predefined-register precedence.
       const auto lookup = table.lookup(scope->id, spelling);
-      if (lookup && lookup->symbol == declaration.id) {
+      if (lookup && lookup->symbol == declaration.id &&
+          (completion.kind == OperandSymbolKind::BranchLabel ||
+           !binding::isSpecialRegister(spelling))) {
         if (result.items.size() == kMaxSymbolCandidates) {
           return false;
         }
@@ -142,6 +216,26 @@ SymbolCandidates completeSymbols(const binding::SymbolTable& table,
     }
   }
   std::ranges::sort(result.items, {}, &SymbolCandidate::spelling);
+  return result;
+}
+
+std::vector<SpecialRegisterCandidate> completeSpecialRegisters(
+    std::string_view prefix, const checker::TargetInfo* target) {
+  const auto& catalog = specialRegisterCatalog();
+  std::vector<SpecialRegisterCandidate> result;
+  for (auto it = std::ranges::lower_bound(catalog, prefix, {}, &SpecialRegister::spelling);
+       it != catalog.end() && it->spelling.starts_with(prefix); ++it) {
+    const auto& info = it->info;
+    if (target &&
+        (target->ptx_version < checker::PtxVersion{info.minimum_ptx_major,
+                                                   info.minimum_ptx_minor} ||
+         target->sm_version < info.minimum_sm ||
+         (!info.required_capability.empty() &&
+          !std::ranges::contains(target->capabilities, info.required_capability)))) {
+      continue;
+    }
+    result.push_back({it->spelling, it->declaration});
+  }
   return result;
 }
 

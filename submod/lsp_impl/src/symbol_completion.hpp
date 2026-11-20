@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "completion.hpp"
@@ -24,8 +25,18 @@ struct SymbolCandidates {
   bool incomplete = false;
 };
 
+/// A predefined register and its SDK-derived declaration.
+struct SpecialRegisterCandidate {
+  std::string_view spelling;
+  std::string_view declaration;
+};
+
 /// Finds matching registers or direct-branch labels visible at the instruction.
 SymbolCandidates completeSymbols(const ptx_frontend::binding::SymbolTable& table,
                                  const SymbolCompletion& completion);
+
+/// Finds predefined registers matching the prefix and any known target.
+std::vector<SpecialRegisterCandidate> completeSpecialRegisters(
+    std::string_view prefix, const ptx_frontend::resolved_ir::checker::TargetInfo* target);
 
 }  // namespace plangd

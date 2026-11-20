@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <variant>
 
+#include <ptx_frontend/base/base.hpp>
 #include <ptx_frontend/cst/ptx_cst.hpp>
 
 namespace plangd {
@@ -15,6 +17,75 @@ namespace {
 namespace binding = ptx_frontend::binding;
 namespace cst = ptx_frontend::syntax_cst;
 using ptx_frontend::TokenKind;
+
+/// Classifies reserved spellings and literals even in recovered source.
+std::optional<SemanticKind> lexicalKind(const ptx_frontend::PtxToken& token) {
+  switch (token.kind) {
+    case TokenKind::DotVersion:
+    case TokenKind::DotTarget:
+    case TokenKind::DotAddressSize:
+    case TokenKind::DotLoc:
+    case TokenKind::DotPragma:
+    case TokenKind::DotFile:
+    case TokenKind::DotSection:
+    case TokenKind::DotExtern:
+    case TokenKind::DotVisible:
+    case TokenKind::DotWeak:
+    case TokenKind::DotCommon:
+    case TokenKind::DotEntry:
+    case TokenKind::DotFunc:
+    case TokenKind::DotCallPrototype:
+    case TokenKind::DotCallTargets:
+    case TokenKind::DotBranchTargets:
+    case TokenKind::DotMaxnreg:
+    case TokenKind::DotMaxntid:
+    case TokenKind::DotReqntid:
+    case TokenKind::DotMinnctapersm:
+    case TokenKind::DotMaxnctapersm:
+    case TokenKind::DotReqnctapercluster:
+    case TokenKind::DotExplicitcluster:
+    case TokenKind::DotMaxclusterrank:
+    case TokenKind::DotNoreturn:
+    case TokenKind::DotReg:
+    case TokenKind::DotAlign:
+    case TokenKind::DotPtr:
+    case TokenKind::DotGlobal:
+    case TokenKind::DotTex:
+    case TokenKind::DotConst:
+    case TokenKind::DotShared:
+    case TokenKind::DotLocal:
+    case TokenKind::DotParam:
+    case TokenKind::AtAtDwarf:
+      return SemanticKind::Keyword;
+    case TokenKind::DotIdent: {
+      if (ptx_frontend::base::find_scalar_type_metadata(token.text)) {
+        return SemanticKind::Type;
+      }
+      // The lexer treats these directives like other dotted words.
+      constexpr std::array<std::string_view, 6> directives{
+          ".alias", ".attribute", ".abi_preserve", ".abi_preserve_control",
+          ".blocksareclusters", ".language",
+      };
+      if (std::ranges::contains(directives, token.text)) {
+        return SemanticKind::Keyword;
+      }
+      return std::nullopt;
+    }
+    case TokenKind::Decimal:
+    case TokenKind::Hex:
+    case TokenKind::Binary:
+    case TokenKind::F64:
+    case TokenKind::F32Hex:
+    case TokenKind::F64Hex:
+      return SemanticKind::Number;
+    case TokenKind::String:
+      return SemanticKind::String;
+    case TokenKind::WarpSz:
+      return SemanticKind::Macro;
+    default:
+      return std::nullopt;
+  }
+}
 
 bool isDeviceFunction(const binding::Symbol& symbol) {
   return symbol.kind == binding::SymbolKind::Function && !symbol.function_is_entry;
@@ -215,9 +286,12 @@ void indexBody(DocumentSyntax& result, const cst::CstFile& file,
       indexFold(result, file, (*block)->left_brace, (*block)->right_brace);
       indexBody(result, file, (*block)->body, symbols, child_scope);
     } else if (const auto* instruction = std::get_if<cst::CstInstruction>(&item)) {
-      result.tokens.push_back({file.token(instruction->opcode).range, SemanticKind::Opcode});
+      result.tokens.push_back({file.token(instruction->opcode).range, SemanticKind::Keyword});
       for (const auto modifier : instruction->modifiers) {
-        result.tokens.push_back({file.token(modifier).range, SemanticKind::Modifier});
+        const auto& token = file.token(modifier);
+        if (!lexicalKind(token)) {
+          result.tokens.push_back({token.range, SemanticKind::Keyword});
+        }
       }
       if (scope) {
         indexCall(result, file, *instruction, *symbols, *scope);
@@ -231,17 +305,36 @@ void indexBody(DocumentSyntax& result, const cst::CstFile& file,
 }
 
 std::optional<SemanticKind> semanticKind(const binding::Symbol& symbol) {
-  if (symbol.state_space == ptx_frontend::base::DeclarationStateSpace::Register) {
-    return SemanticKind::Register;
-  }
   switch (symbol.kind) {
     case binding::SymbolKind::Label: return SemanticKind::Label;
     case binding::SymbolKind::Function: return SemanticKind::Function;
     case binding::SymbolKind::Variable:
     case binding::SymbolKind::InputParameter:
     case binding::SymbolKind::ReturnParameter:
-    case binding::SymbolKind::CallParameter: return SemanticKind::Data;
+    case binding::SymbolKind::CallParameter: return SemanticKind::Variable;
     default: return std::nullopt;
+  }
+}
+
+/// Uses syntax roles for operands whose declarations are missing or incomplete.
+std::optional<SemanticKind> unboundKind(const binding::SymbolReference& reference) {
+  if (reference.classification == binding::ReferenceClassification::SpecialRegister) {
+    return SemanticKind::Variable;
+  }
+  using ReferenceKind = binding::ReferenceKind;
+  switch (reference.kind) {
+    case ReferenceKind::InstructionOperand:
+    case ReferenceKind::Predicate:
+    case ReferenceKind::CallArgument:
+    case ReferenceKind::CallReturnParameter:
+      return SemanticKind::Variable;
+    case ReferenceKind::CallTarget:
+      return reference.spelling.starts_with('%') ? SemanticKind::Variable
+                                                  : SemanticKind::Function;
+    case ReferenceKind::BranchTarget:
+      return SemanticKind::Label;
+    default:
+      return std::nullopt;
   }
 }
 
@@ -258,12 +351,10 @@ void indexBoundTokens(DocumentSyntax& result, const binding::SymbolTable& symbol
     }
   }
   for (const auto& reference : symbols.references()) {
-    if (reference.classification == binding::ReferenceClassification::SpecialRegister) {
-      result.tokens.push_back({reference.range, SemanticKind::Register});
-    } else if (reference.target) {
-      if (const auto kind = semanticKind(symbols.symbol(reference.target->symbol))) {
-        result.tokens.push_back({reference.range, *kind});
-      }
+    const auto kind = reference.target ? semanticKind(symbols.symbol(reference.target->symbol))
+                                       : unboundKind(reference);
+    if (kind) {
+      result.tokens.push_back({reference.range, *kind});
     }
   }
 }
@@ -285,6 +376,11 @@ DocumentSyntax indexDocumentSyntax(const cst::CstFile& file,
   const auto* module = file.module();
   if (!module) {
     return result;
+  }
+  for (const auto& token : file.tokens) {
+    if (const auto kind = lexicalKind(token)) {
+      result.tokens.push_back({token.range, *kind});
+    }
   }
   for (const auto& item : module->items) {
     const auto* function = std::get_if<cst::CstFunction>(&item);
