@@ -2,8 +2,8 @@ configure_file(src/version.hpp.in generated/version.hpp @ONLY)
 
 add_executable(plangd src/main.cpp)
 add_executable(plangd::plangd ALIAS plangd)
-target_include_directories(plangd PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_link_libraries(plangd PRIVATE plangd_lsp_impl)
+register_headers(plangd app PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(plangd PRIVATE plangd::lsp_impl)
 
 if(BUILD_TESTING)
     add_test(NAME plangd.stdio

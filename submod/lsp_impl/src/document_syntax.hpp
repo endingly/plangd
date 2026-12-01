@@ -57,6 +57,7 @@ struct DocumentSyntax {
   std::vector<ptx_frontend::SourceRange> folds;
   std::vector<SemanticOccurrence> tokens;
   std::unordered_map<std::uint32_t, FunctionDeclaration> functions;
+  std::unordered_map<std::uint32_t, ptx_frontend::SourceRange> module_storage;
   std::vector<DirectCall> calls;
 };
 

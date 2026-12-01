@@ -39,4 +39,10 @@ SymbolCandidates completeSymbols(const ptx_frontend::binding::SymbolTable& table
 std::vector<SpecialRegisterCandidate> completeSpecialRegisters(
     std::string_view prefix, const ptx_frontend::resolved_ir::checker::TargetInfo* target);
 
+/// Finds valid selectors for a predefined or locally declared vector register.
+std::vector<std::string_view> completeRegisterComponents(
+    const ptx_frontend::binding::SymbolTable* table,
+    const RegisterComponentCompletion& completion,
+    const ptx_frontend::resolved_ir::checker::TargetInfo* target);
+
 }  // namespace plangd

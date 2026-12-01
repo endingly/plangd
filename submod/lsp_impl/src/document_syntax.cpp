@@ -383,6 +383,23 @@ DocumentSyntax indexDocumentSyntax(const cst::CstFile& file,
     }
   }
   for (const auto& item : module->items) {
+    if (symbols) {
+      if (const auto* storage = std::get_if<cst::CstVariableDeclaration>(&item)) {
+        const auto state = file.token(storage->state_space).kind;
+        if (state == ptx_frontend::TokenKind::DotGlobal ||
+            state == ptx_frontend::TokenKind::DotConst) {
+          for (const auto& declarator : storage->declarators) {
+            const auto& name = file.token(declarator.name);
+            if (const auto symbol = symbols->exactDeclaration(symbols->moduleScope(),
+                                                              name.text, false)) {
+              result.module_storage.try_emplace(symbol->value,
+                                                file.sourceRange(storage->token_range));
+            }
+          }
+        }
+        continue;
+      }
+    }
     const auto* function = std::get_if<cst::CstFunction>(&item);
     if (!function) {
       continue;

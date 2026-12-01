@@ -8,12 +8,11 @@
 #include <tuple>
 #include <utility>
 
-#include <ptx_frontend/base/ptx_special_register.hpp>
 #include <ptx_frontend/lexer/ptx_lexer.hpp>
 #include <ptx_frontend/resolved_ir/ptx_resolved_ir_checker_support.hpp>
 
-#include "instruction_docs.gen.hpp"
-#include "instruction_modifiers.gen.hpp"
+#include <plangd/lsp_impl/instruction_docs.gen.hpp>
+#include <plangd/lsp_impl/instruction_modifiers.gen.hpp>
 
 namespace plangd {
 namespace {
@@ -38,22 +37,56 @@ enum class BodyPosition {
 
 /// A recognized instruction whose operands may still be under the cursor.
 struct OperandContext {
+  enum class CallPosition { Target, Returns, AfterReturns };
+
   SourcePos instruction;
   OperandSymbolKind kind;
   std::optional<TokenKind> previous;
+  CallPosition call_position = CallPosition::Target;
 
-  /// A direct branch accepts only its first operand as a label.
   bool acceptsIdentifier() const {
-    return kind == OperandSymbolKind::Register || !previous;
+    return isRegisterOperand(kind) || !previous || call_position == CallPosition::Returns;
+  }
+
+  OperandSymbolKind candidateKind(std::string_view spelling = {}) const {
+    if (kind == OperandSymbolKind::CallTarget &&
+        (call_position == CallPosition::Returns || spelling.starts_with('%'))) {
+      return OperandSymbolKind::Register;
+    }
+    return kind;
+  }
+
+  void consume(TokenKind token, bool in_pack) {
+    if (kind == OperandSymbolKind::WritableRegister && token == TokenKind::Comma && !in_pack) {
+      kind = OperandSymbolKind::Register;
+    } else if (kind == OperandSymbolKind::CallTarget) {
+      if (call_position == CallPosition::Returns) {
+        if (token == TokenKind::RParen) {
+          call_position = CallPosition::AfterReturns;
+        }
+      } else if (token == TokenKind::Comma) {
+        if (call_position == CallPosition::AfterReturns) {
+          call_position = CallPosition::Target;
+          previous.reset();
+          return;
+        }
+        kind = OperandSymbolKind::Register;
+      } else if (!previous && token == TokenKind::LParen) {
+        call_position = CallPosition::Returns;
+      }
+    }
+    previous = token;
   }
 
   /// A fresh operand can be completed after separators or a direct branch mnemonic.
   std::optional<SymbolCompletion> emptyOperandAt(SourcePos cursor) const {
-    if ((kind == OperandSymbolKind::BranchLabel && !previous) ||
-        (kind == OperandSymbolKind::Register &&
+    const auto candidate = candidateKind();
+    if (((candidate == OperandSymbolKind::BranchLabel ||
+          candidate == OperandSymbolKind::CallTarget) && !previous) ||
+        (isRegisterOperand(candidate) &&
          (previous == TokenKind::Comma || previous == TokenKind::LBracket ||
           previous == TokenKind::LBrace || previous == TokenKind::LParen))) {
-      return SymbolCompletion{kind, instruction, {}, {cursor, cursor}};
+      return SymbolCompletion{candidate, instruction, {}, {cursor, cursor}};
     }
     return std::nullopt;
   }
@@ -101,7 +134,7 @@ struct CompletionContext {
           (kind == TokenKind::Semicolon || kind == TokenKind::RBrace)) {
         operands.reset();
       } else {
-        operands->previous = kind;
+        operands->consume(kind, other_braces != 0);
       }
     }
     if (other_braces != 0) {
@@ -173,6 +206,19 @@ struct CompletionContext {
     }
   }
 };
+
+OperandSymbolKind firstOperandKind(std::string_view opcode) {
+  if (opcode == "bra") {
+    return OperandSymbolKind::BranchLabel;
+  }
+  if (opcode == "call") {
+    return OperandSymbolKind::CallTarget;
+  }
+  if (opcode == "mov") {
+    return OperandSymbolKind::WritableRegister;
+  }
+  return OperandSymbolKind::Register;
+}
 
 /// Compares one-based line and byte column in source order.
 bool before(SourcePos lhs, SourcePos rhs) {
@@ -363,38 +409,46 @@ std::optional<InstructionCompletion> instructionCompletionAt(
         return std::move(*modifier);
       }
       if (std::ranges::binary_search(instructionOpcodes(), token.text)) {
-        context.operands = OperandContext{
-            token.range.start, token.text == "bra" ? OperandSymbolKind::BranchLabel
-                                                   : OperandSymbolKind::Register,
-            std::nullopt};
+        context.operands = OperandContext{token.range.start, firstOperandKind(token.text),
+                                          std::nullopt};
         context.body = BodyPosition::Statement;
         continue;
       }
     }
     if (const auto& operands = context.operands) {
+      const auto kind = operands->candidateKind(token.text);
       // A lone '%' has its own lexer kind until the register name arrives.
       const bool register_prefix = token.kind == TokenKind::Percent &&
-                                   operands->kind == OperandSymbolKind::Register;
+                                   isRegisterOperand(kind);
       const bool operand_name = identifier || register_prefix;
       if (operand_name && operands->acceptsIdentifier() &&
           token.range.start.line == cursor.line) {
-        auto range = token.range;
+        const auto range = token.range;
         std::optional<SourceRange> special_register_range;
         const auto& next = lexer.peek();
-        if (operands->kind == OperandSymbolKind::Register &&
-            token.text.starts_with('%') &&
+        if (isRegisterOperand(kind) &&
             next.range.start == range.end && isModifierFragment(next.kind)) {
-          // A full special-register completion replaces a stale selector as well.
-          special_register_range = SourceRange{range.start, next.range.end};
-          if (const auto reg = ptx_frontend::base::lookup(token.text);
-              reg && reg->vector_width > 1) {
-            range = *special_register_range;
+          // The dot belongs to an operand, so completing the selector keeps it.
+          const SourcePos selector{next.range.start.line, next.range.start.column + 1};
+          if (!before(cursor, selector) && !before(next.range.end, cursor)) {
+            const auto start = static_cast<std::size_t>(selector.column - 1);
+            const auto length = static_cast<std::size_t>(cursor.column - selector.column);
+            return RegisterComponentCompletion{
+                token.text, operands->instruction,
+                std::string(cursor_line.substr(start, length)),
+                {selector, next.range.end},
+                kind == OperandSymbolKind::WritableRegister,
+            };
+          }
+          if (token.text.starts_with('%')) {
+            // A full special-register completion also replaces a stale selector.
+            special_register_range = SourceRange{range.start, next.range.end};
           }
         }
         if (!before(range.end, cursor) && next.kind != TokenKind::Colon) {
           const auto start = static_cast<std::size_t>(range.start.column - 1);
           const auto length = static_cast<std::size_t>(cursor.column - range.start.column);
-          return SymbolCompletion{operands->kind, operands->instruction,
+          return SymbolCompletion{kind, operands->instruction,
                                   std::string(cursor_line.substr(start, length)), range,
                                   special_register_range};
         }

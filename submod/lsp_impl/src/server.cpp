@@ -7,6 +7,7 @@
 
 #include "document_syntax.hpp"
 #include "documents.hpp"
+#include "request_logging.hpp"
 
 namespace plangd {
 namespace {
@@ -31,11 +32,11 @@ lsp::MarkupKind hoverKind(const lsp::ClientCapabilities& capabilities) {
 }  // namespace
 
 void registerHandlers(lsp::ServerEndpoint& endpoint, std::string_view version,
-                      bool& shutdown_requested) {
+                      bool& shutdown_requested, Logger logger) {
   auto options = std::make_shared<DocumentClientOptions>(
       DocumentClientOptions{.hover_kind = lsp::MarkupKind::PlainText});
-  endpoint.onInitialize(
-      [version = std::string(version), options](lsp::InitializeParams&& params) {
+  endpoint.onInitialize(withRequestLogging<lsp::requests::Initialize>(
+      logger, [version = std::string(version), options](lsp::InitializeParams&& params) {
         options->hover_kind = hoverKind(params.capabilities);
         const auto& workspace = params.capabilities.workspace;
         options->versioned_edits = workspace && workspace->workspaceEdit &&
@@ -83,14 +84,19 @@ void registerHandlers(lsp::ServerEndpoint& endpoint, std::string_view version,
                 },
             .serverInfo = lsp::ServerInfo{.name = "plangd", .version = version},
         };
-      });
-  endpoint.onInitialized([](lsp::InitializedParams&&) {});
-  endpoint.onShutdown([&shutdown_requested]() -> lsp::ShutdownResult {
-    shutdown_requested = true;
-    return {};
-  });
-  endpoint.onExit([] {});
-  registerDocumentHandlers(endpoint, options);
+      }));
+  endpoint.onInitialized(withRequestLogging<lsp::notifications::Initialized>(
+      logger, [logger](lsp::InitializedParams&&) {
+        logger.write(LogLevel::Info, "Client initialized");
+      }));
+  endpoint.onShutdown(withRequestLogging<lsp::requests::Shutdown>(
+      logger, [&shutdown_requested, logger]() -> lsp::ShutdownResult {
+        shutdown_requested = true;
+        logger.write(LogLevel::Info, "Shutdown requested");
+        return {};
+      }));
+  endpoint.onExit(withRequestLogging<lsp::notifications::Exit>(logger, [] {}));
+  registerDocumentHandlers(endpoint, options, logger);
 }
 
 }  // namespace plangd

@@ -34,7 +34,11 @@ struct ModifierCompletion {
   ptx_frontend::SourceRange range;
 };
 
-enum class OperandSymbolKind { Register, BranchLabel };
+enum class OperandSymbolKind { Register, WritableRegister, BranchLabel, CallTarget };
+
+constexpr bool isRegisterOperand(OperandSymbolKind kind) {
+  return kind == OperandSymbolKind::Register || kind == OperandSymbolKind::WritableRegister;
+}
 
 /// An operand spelling and the instruction position identifying its scope.
 struct SymbolCompletion {
@@ -45,6 +49,15 @@ struct SymbolCompletion {
   std::optional<ptx_frontend::SourceRange> special_register_range{};
 };
 
+/// The selector under the cursor, where the leading period stays in the source.
+struct RegisterComponentCompletion {
+  std::string name;
+  ptx_frontend::SourcePos instruction;
+  std::string prefix;
+  ptx_frontend::SourceRange range;
+  bool writable = false;
+};
+
 /// A modifier spelling from the generated table and the source it replaces.
 struct ModifierCandidate {
   std::string_view spelling;
@@ -52,7 +65,8 @@ struct ModifierCandidate {
 };
 
 using InstructionCompletion =
-    std::variant<MnemonicCompletion, ModifierCompletion, SymbolCompletion>;
+    std::variant<MnemonicCompletion, ModifierCompletion, SymbolCompletion,
+                 RegisterComponentCompletion>;
 
 /// Finds a position to complete in an instruction, even in unfinished code.
 std::optional<InstructionCompletion> instructionCompletionAt(

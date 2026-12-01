@@ -9,6 +9,8 @@ enum class MarkupKind;
 
 namespace plangd {
 
+class Logger;
+
 /// Client capabilities needed when formatting document responses.
 struct DocumentClientOptions {
   lsp::MarkupKind hover_kind;
@@ -20,6 +22,7 @@ struct DocumentClientOptions {
 
 /// Registers the open-document handlers using the negotiated client options.
 void registerDocumentHandlers(lsp::ServerEndpoint& endpoint,
-                              std::shared_ptr<const DocumentClientOptions> options);
+                              std::shared_ptr<const DocumentClientOptions> options,
+                              Logger logger);
 
 }  // namespace plangd

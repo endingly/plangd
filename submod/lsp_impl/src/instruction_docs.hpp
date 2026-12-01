@@ -5,7 +5,7 @@
 
 #include <ptx_frontend/common/source_loc.hpp>
 
-#include "instruction_docs.gen.hpp"
+#include <plangd/lsp_impl/instruction_docs.gen.hpp>
 
 namespace ptx_frontend::syntax_cst {
 struct CstFile;

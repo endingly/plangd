@@ -1,3 +1,5 @@
+include(register_headers)
+
 if(NOT DEFINED Python3_EXECUTABLE)
     set(plangd_venv "$ENV{VIRTUAL_ENV}")
     if(NOT plangd_venv)

@@ -34,6 +34,7 @@ file(GLOB_RECURSE codegen_inputs CONFIGURE_DEPENDS
     "${codegen_source_dir}/plangd/code_gen/*.j2"
 )
 set(generated_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${generated_dir}")
 set(instruction_docs_header "${generated_dir}/instruction_docs.gen.hpp")
 set(instruction_docs_source "${generated_dir}/instruction_docs.gen.cpp")
 set(instruction_modifiers_header "${generated_dir}/instruction_modifiers.gen.hpp")
@@ -61,7 +62,8 @@ add_library(plangd_lsp_impl STATIC
     "${instruction_modifiers_header}"
     "${instruction_modifiers_source}"
 )
-target_include_directories(plangd_lsp_impl
+add_library(plangd::lsp_impl ALIAS plangd_lsp_impl)
+register_headers(plangd_lsp_impl lsp_impl
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE "${generated_dir}"
 )

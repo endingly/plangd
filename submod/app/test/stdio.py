@@ -3,7 +3,7 @@ import subprocess
 import sys
 
 
-def exchange(executable, messages):
+def exchange(executable, messages, *, args=()):
     """Run one stdio session and decode all its LSP responses."""
     frames = []
     for message in messages:
@@ -11,7 +11,7 @@ def exchange(executable, messages):
         frames.append(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
 
     process = subprocess.run(
-        [executable], input=b"".join(frames), capture_output=True, timeout=5
+        [executable, *args], input=b"".join(frames), capture_output=True, timeout=5
     )
     responses = []
     output = process.stdout
@@ -26,6 +26,57 @@ def exchange(executable, messages):
         responses.append(json.loads(body[:length]))
         output = body[length:]
     return process, responses
+
+
+def check_logging(executable, version, initialize, shutdown):
+    """Check log filtering without changing the LSP traffic on stdout."""
+    uri = "file:///tmp/plangd-log-payload-marker.ptx"
+    messages = [
+        *initialize,
+        {"method": "$/setTrace", "params": {"value": "off"}},
+        {"method": "textDocument/didOpen", "params": {"textDocument": {
+            "uri": uri, "languageId": "ptx", "version": 1,
+            "text": ".entry demo() { ret; } // log-payload-marker",
+        }}},
+        {"id": 3, "method": "textDocument/documentSymbol", "params": {
+            "textDocument": {"uri": uri},
+        }},
+        *shutdown,
+    ]
+    baseline, responses = exchange(executable, messages, args=("--log=error",))
+    assert baseline.returncode == 0 and not baseline.stderr, baseline
+    assert [item["id"] for item in responses if "id" in item] == [1, 3, 2], responses
+
+    for args in [(), ("--log=info",), ("--log=verbose",)]:
+        process, _ = exchange(executable, messages, args=args)
+        assert process.returncode == 0 and process.stdout == baseline.stdout, process
+        log = process.stderr.decode("utf-8")
+        assert f"plangd [info] Starting plangd {version} over stdio" in log, log
+        assert "plangd [info] Client initialized" in log, log
+        assert "plangd [info] Shutdown requested" in log, log
+        assert "plangd [info] Stopped plangd" in log, log
+        assert "log-payload-marker" not in log, log
+        if args == ("--log=verbose",):
+            for method in ["initialize", "textDocument/didOpen",
+                           "textDocument/documentSymbol", "shutdown", "exit"]:
+                prefix = f"plangd [verbose] {method} took "
+                assert any(line.startswith(prefix) and line.endswith(" us")
+                           for line in log.splitlines()), log
+        else:
+            assert "[verbose]" not in log, log
+
+    process, responses = exchange(
+        executable, [{"method": "exit"}], args=("--log=error",)
+    )
+    assert process.returncode == 1 and responses == [], process
+    assert b"plangd [error] Exited before the shutdown request" in process.stderr, process
+    assert b"[info]" not in process.stderr, process
+
+    invalid = subprocess.run(
+        [executable, "--log=unknown"], capture_output=True, timeout=5
+    )
+    assert invalid.returncode == 1 and not invalid.stdout, invalid
+    assert b"--log=<error|info|verbose>" in invalid.stderr, invalid
 
 
 def check_document_sync(executable, initialize, shutdown):
@@ -232,8 +283,10 @@ def check_semantic_diagnostics(executable, initialize, shutdown):
         "location": {"uri": uri, "range": token_range(valid, 5, "%r")},
         "message": "Previous declaration is here.",
     }], duplicate
-    diagnostic_at(errors, binding_errors, 7, "%unknown", "Unresolved")
-    diagnostic_at(errors, binding_errors, 8, "missing", "Unresolved branch target")
+    unresolved = diagnostic_at(errors, binding_errors, 7, "%unknown", "Unresolved")
+    assert unresolved["code"] == "unresolved-register", unresolved
+    branch = diagnostic_at(errors, binding_errors, 8, "missing", "Unresolved branch target")
+    assert "code" not in branch, branch
     assert len(target) == 1, target
     diagnostic_at(target, invalid_target, 8, "%r", "must name a label")
 
@@ -472,6 +525,17 @@ def check_editor_features(executable, initialize, shutdown):
         request(35, "signatureHelp", 28, "remote"),
         request(39, "definition", 35, "alias_helper"),
         request(40, "signatureHelp", 35, "1"),
+        request(41, "references", 11, "helper", context={"includeDeclaration": False}),
+        request(42, "references", 27, "helper", context={"includeDeclaration": True}),
+        request(43, "references", 35, "alias_helper", context={"includeDeclaration": False}),
+        request(44, "references", 6, "remote", context={"includeDeclaration": True}),
+        request(45, "references", 5, "helper", context={"includeDeclaration": False}),
+        request(46, "prepareRename", 27, "helper"),
+        request(47, "hover", 18, "count"),
+        request(48, "hover", 19, "bias"),
+        request(49, "hover", 27, "helper"),
+        request(50, "hover", 35, "alias_helper"),
+        request(51, "hover", 28, "remote"),
         edited, partial_signature, request(37, "foldingRange"),
         {"method": "textDocument/didClose", "params": {"textDocument": {"uri": uri}}},
         request(38, "semanticTokens/full"), *shutdown,
@@ -496,8 +560,27 @@ def check_editor_features(executable, initialize, shutdown):
         33: None,
         38: None,
         39: location(11, "helper"),
+        41: [location(27, "helper"), location(35, "alias_helper")],
+        42: [location(5, "helper"), location(11, "helper"), location(27, "helper"),
+             location(34, "alias_helper"), location(35, "alias_helper")],
+        43: [location(27, "helper"), location(35, "alias_helper")],
+        44: [location(6, "remote"), location(28, "remote")],
+        45: [location(27, "helper"), location(35, "alias_helper")],
+        46: None,
     }.items():
         assert results[request_id].get("result", ...) == expected, results[request_id]
+
+    for request_id, line, spelling, declaration in [
+        (47, 18, "count", ".global .u32 count;"),
+        (48, 19, "bias", ".const .u32 bias = 7;"),
+        (49, 27, "helper", ".func helper(.reg .u32 value)"),
+        (50, 35, "alias_helper", ".func helper(.reg .u32 value)"),
+        (51, 28, "remote", ".func remote()"),
+    ]:
+        assert results[request_id]["result"] == {
+            "contents": {"kind": "plaintext", "value": declaration},
+            "range": span(line, spelling),
+        }, results[request_id]
 
     def fold(start, end):
         return {
@@ -1113,7 +1196,9 @@ def check_symbol_completion(executable, initialize, shutdown):
         if incomplete:
             assert result["isIncomplete"] is True, (request_id, result)
             result = result["items"]
-        if "%r0" in declarations and cases[request_id - 100][1] in ("", "%"):
+        if request_id == 100:
+            assert all(not item["detail"].startswith(".sreg ") for item in result), result
+        if request_id == 102:
             assert {"%r0", "%tid.x"} <= {item["label"] for item in result}, result
         # Built-ins share the register list. This test checks the scoped declarations.
         result = [item for item in result if not item["detail"].startswith(".sreg ")]
@@ -1127,36 +1212,48 @@ def check_symbol_completion(executable, initialize, shutdown):
 
 
 def check_special_register_completion(executable, initialize, shutdown):
-    """Check predefined register spellings, target filtering and whole-operand edits."""
+    """Check whole-register and vector selector candidates and edit ranges."""
     uri = "file:///tmp/plangd-special-registers.ptx"
     header = ".version 8.0\r\n.target sm_90\r\n.address_size 64\r\n"
-    kernel = ".entry demo() {\r\n  .reg .u32 %r;\r\n"
-
-    def components(base):
-        return {f"{base}.{component}": ".u32" for component in "xyz"}
-
-    tid = components("%tid")
+    kernel = (
+        ".entry demo() {\r\n  .reg .u32 %r;\r\n"
+        "  .reg .v2 .u32 %pair;\r\n  .reg .v4 .u32 coords;\r\n"
+    )
+    lanes = ("x", "y", "z")
+    tid = {"%tid": ".v4 .u32", **{f"%tid.{component}": ".u32" for component in lanes}}
+    pair = ("x", "y", "r", "g")
     cases = [
-        (header, "  mov.u32 %r, %ti|", "%ti", {"%tid": ".v4 .u32", **tid}),
-        (header, "  /* 中文🚀 */ mov.u32 %r, %ti|d.y;", "%tid.y",
-         {"%tid": ".v4 .u32", **tid}),
-        (header, "  mov.u32 %r, %ti|.y;", "%ti.y", {"%tid": ".v4 .u32", **tid}),
-        (header, "  mov.u32 %r, %tid.|", "%tid.", tid),
-        (header, "  mov.u32 %r, %tid.|y;", "%tid.y", tid),
-        (header, "  mov.u32 %r, %tid.y|;", "%tid.y", {"%tid.y": ".u32"}),
-        (header, "  mov.u32 %r, %tid.w|;", "%tid.w", None),
+        (header, "  mov.u32 %r, %ti|", "%ti", tid),
+        (header, "  /* 中文🚀 */ mov.u32 %r, %ti|d.y;", "%tid.y", tid),
+        (header, "  mov.u32 %r, %ti|.y;", "%ti.y", tid),
+        (header, "  mov.u32 %r, %tid.|", "", lanes),
+        (header, "  /* 中文🚀 */ mov.u32 %r, %tid.|y;", "y", lanes),
+        (header, "  mov.u32 %r, %tid.y|junk;", "yjunk", ("y",)),
+        (header, "  mov.u32 %r, %tid.w|;", "w", None),
+        (header, "  mov.u32 %ti|, 0;", "%ti", None),
+        (header, "  mov.u32 %tid.|, 0;", "", None),
+        (header, "  mov.v2.u32 {%r, %tid.|}, %pair;", "", None),
+        (header, "  mov.u32 %pair.|, 0;", "", pair),
         (header, "  mov.u32 %r, %lane|", "%lane", {"%laneid": ".u32", **{
             f"%lanemask_{suffix}": ".u32" for suffix in ("eq", "le", "lt", "ge", "gt")
         }}),
         (header, "  mov.u64 %r, %pm7|_64;", "%pm7_64", {"%pm7": ".u32", "%pm7_64": ".u64"}),
         (header, "  mov.b32 %r, %envreg31|;", "%envreg31", {"%envreg31": ".b32"}),
         (header, "  mov.b32 %r, %envreg32|;", "%envreg32", None),
-        (header, "  mov.u32 %r, %clusterid.|", "%clusterid.", components("%clusterid")),
-        (header.replace("sm_90", "sm_80"), "  mov.u32 %r, %clusterid.|", "%clusterid.", None),
-        (header.replace("8.0", "7.7"), "  mov.u32 %r, %clusterid.|", "%clusterid.", None),
-        ("", "  mov.u32 %r, %clusterid.|", "%clusterid.", components("%clusterid")),
+        (header, "  mov.u32 %r, %clusterid.|", "", lanes),
+        (header.replace("sm_90", "sm_80"), "  mov.u32 %r, %clusterid.|", "", None),
+        (header.replace("8.0", "7.7"), "  mov.u32 %r, %clusterid.|", "", None),
+        ("", "  mov.u32 %r, %clusterid.|", "", lanes),
         (header, "  bra %ti|", "%ti", None),
-        (header, "  mov.u32 %r, %r.|", "%r.", None),
+        (header, "  mov.u32 %r, %r.|", "", None),
+        (header, "  mov.u32 %r, %clock.|", "", None),
+        (header, "  mov.u32 %r, %missing.|", "", None),
+        (header, "  mov.u32 %r, %pair.|", "", pair),
+        (header, "  mov.u32 %r, %pair.z|", "z", None),
+        (header, "  mov.u32 %r, coords.|w;", "w", ("x", "y", "z", "w", "r", "g", "b", "a")),
+        (header, "  mov.u32 %r, coords.g|;", "g", ("g",)),
+        (header, "  { .reg .v2 .u32 coords; mov.u32 %r, coords.|", "", pair),
+        (header, "  bra coords.|", "", None),
     ]
     messages = [*initialize, {"method": "textDocument/didOpen", "params": {
         "textDocument": {"uri": uri, "languageId": "ptx", "version": 0, "text": header},
@@ -1169,7 +1266,9 @@ def check_special_register_completion(executable, initialize, shutdown):
     for request_id, (directives, marked, fragment, candidates) in enumerate(cases, start=100):
         left, right = marked.split("|")
         line = (directives + kernel).count("\r\n")
-        start = (left + right).index(fragment)
+        start = (left + right).rfind(fragment, max(0, len(left) - len(fragment)),
+                                    len(left) + len(fragment))
+        assert start >= 0, marked
         expected[request_id] = (candidates, {
             "start": {"line": line, "character": utf16(left[:start])},
             "end": {"line": line, "character": utf16((left + right)[:start + len(fragment)])},
@@ -1194,11 +1293,81 @@ def check_special_register_completion(executable, initialize, shutdown):
         if candidates is None:
             assert result is None, (request_id, result)
             continue
+        if isinstance(candidates, tuple):
+            assert result == [
+                {"label": name, "kind": 5, "textEdit": {"range": edit_range, "newText": name}}
+                for name in candidates
+            ], (request_id, result)
+            continue
         assert result == [
             {"label": name, "kind": 6, "detail": f".sreg {candidates[name]} {name};",
              "textEdit": {"range": edit_range, "newText": name}}
             for name in sorted(candidates)
         ], (request_id, result)
+
+
+def check_call_completion(executable, initialize, shutdown):
+    """Complete same-file device functions in the direct call target slot."""
+    uri = "file:///tmp/plangd-call-completion.ptx"
+    lines = [
+        ".version 8.0",
+        ".target sm_90",
+        ".address_size 64",
+        ".func helper(.reg .u32 arg);",
+        ".func helper(.reg .u32 value) { ret; }",
+        ".extern .func remote();",
+        ".entry entrypoint() { ret; }",
+        ".entry demo() {",
+        "  .reg .u32 %r;",
+        "  .reg .u64 %ptr;",
+        "  .reg .u32 helper_local;",
+        "  call.uni he|lper, (%r);",
+        "  call (%r), re|mote;",
+        "  call entry|;",
+        "  call helper, (help|);",
+        "  call %pt|r;",
+        "  call |;",
+        "}",
+    ]
+    opened = {"method": "textDocument/didOpen", "params": {"textDocument": {
+        "uri": uri, "languageId": "ptx", "version": 1,
+        "text": "\n".join(lines).replace("|", ""),
+    }}}
+    requests = [
+        {"id": 100 + line, "method": "textDocument/completion", "params": {
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": text.index("|")},
+        }}
+        for line, text in enumerate(lines) if "|" in text
+    ]
+    process, responses = exchange(executable, [*initialize, opened, *requests, *shutdown])
+    assert process.returncode == 0, process.stderr
+    results = {item["id"] - 100: item["result"] for item in responses if item.get("id", 0) >= 100}
+
+    def function(line, fragment, name, signature):
+        start = lines[line].replace("|", "").index(fragment) if fragment else lines[line].index("|")
+        return {
+            "label": name, "kind": 3, "detail": signature,
+            "textEdit": {"newText": name, "range": {
+                "start": {"line": line, "character": start},
+                "end": {"line": line, "character": start + len(fragment)},
+            }},
+        }
+
+    helper = ".func helper(.reg .u32 value)"
+    remote = ".func remote()"
+    local_helper = function(11, "helper", "helper", helper)
+    assert results[11] == [local_helper, {
+        "label": "helper_local", "kind": 6, "detail": ".reg .u32 helper_local;",
+        "textEdit": {**local_helper["textEdit"], "newText": "helper_local"},
+    }], results[11]
+    assert results[12] == [function(12, "remote", "remote", remote)], results[12]
+    assert results[13] is None, results[13]
+    assert all(item["kind"] != 3 for item in results[14]), results[14]
+    assert [item["label"] for item in results[15]] == ["%ptr"], results[15]
+    assert [item for item in results[16] if item["kind"] == 3] == [
+        function(16, "", "helper", helper), function(16, "", "remote", remote),
+    ], results[16]
 
 
 def check_symbol_rename(executable, initialize, shutdown):
@@ -1388,6 +1557,7 @@ if __name__ == "__main__":
         [executable, "--version"], capture_output=True, text=True, check=True
     )
     assert version_result.stdout == f"plangd {version}\n", version_result
+    assert version_result.stderr == "", version_result
 
     initialize = [
         {
@@ -1426,6 +1596,7 @@ if __name__ == "__main__":
     assert process.returncode == 1, process
     assert responses == [], responses
 
+    check_logging(executable, version, initialize, shutdown)
     check_document_sync(executable, initialize, shutdown)
     check_semantic_diagnostics(executable, initialize, shutdown)
     check_document_outline(executable, initialize, shutdown)
@@ -1435,4 +1606,5 @@ if __name__ == "__main__":
     check_instruction_completion(executable, initialize, shutdown)
     check_symbol_completion(executable, initialize, shutdown)
     check_special_register_completion(executable, initialize, shutdown)
+    check_call_completion(executable, initialize, shutdown)
     check_symbol_rename(executable, initialize, shutdown)

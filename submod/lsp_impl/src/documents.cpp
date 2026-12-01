@@ -27,6 +27,7 @@
 #include "completion_target.hpp"
 #include "document_syntax.hpp"
 #include "instruction_docs.hpp"
+#include "request_logging.hpp"
 #include "symbol_completion.hpp"
 #include "symbol_rename.hpp"
 
@@ -53,12 +54,6 @@ struct Document {
   lsp::Array<lsp::DocumentSymbol> outline{};
   std::optional<ptx_frontend::binding::SymbolTable> symbols{};
   DocumentSyntax syntax{};
-};
-
-/// A bound symbol and the range of the reference under the cursor.
-struct ResolvedReference {
-  const ptx_frontend::binding::Symbol& symbol;
-  ptx_frontend::SourceRange range;
 };
 
 /// A local symbol identity and the exact token selected under the cursor.
@@ -204,6 +199,17 @@ bool contains(ptx_frontend::SourceRange range, ptx_frontend::SourcePos point) {
   return coordinates(range.start) <= cursor && cursor < coordinates(range.end);
 }
 
+bool isUnresolvedRegister(const binding::SymbolReference& reference) {
+  using Kind = binding::ReferenceKind;
+  if (reference.classification != binding::ReferenceClassification::Unresolved ||
+      !reference.spelling.starts_with('%')) {
+    return false;
+  }
+  return reference.kind == Kind::InstructionOperand || reference.kind == Kind::Predicate ||
+         reference.kind == Kind::CallArgument || reference.kind == Kind::CallReturnParameter ||
+         reference.kind == Kind::CallTarget;
+}
+
 /// Converts a frontend error to a diagnostic for the current editor snapshot.
 lsp::Diagnostic documentDiagnostic(const Document& document,
                                    ptx_frontend::SourceRange range,
@@ -264,7 +270,8 @@ void appendSemanticDiagnostics(lsp::PublishDiagnosticsParams& params,
   std::ranges::sort(invalid_integers, {}, start_key);
 
   std::set<std::tuple<RangeKey, std::optional<RangeKey>, std::string_view>> seen;
-  const auto append = [&](const auto& error, const char* related_message) {
+  const auto append = [&](const auto& error, const char* related_message,
+                          std::string_view code = {}) {
     if (std::ranges::any_of(recovered_functions, [&](auto range) {
           return contains(range, error.range.start);
         })) {
@@ -275,6 +282,9 @@ void appendSemanticDiagnostics(lsp::PublishDiagnosticsParams& params,
       return;
     }
     auto diagnostic = documentDiagnostic(document, error.range, error.message);
+    if (!code.empty()) {
+      diagnostic.code = std::string(code);
+    }
     if (related_information && error.previous_range) {
       diagnostic.relatedInformation.emplace().push_back({
           .location = {params.uri, toLspRange(document, *error.previous_range)},
@@ -283,8 +293,18 @@ void appendSemanticDiagnostics(lsp::PublishDiagnosticsParams& params,
     }
     params.diagnostics.push_back(std::move(diagnostic));
   };
+  std::set<RangeKey> unresolved_registers;
+  for (const auto& reference : bound.table.references()) {
+    if (isUnresolvedRegister(reference)) {
+      unresolved_registers.insert(range_key(reference.range));
+    }
+  }
   for (const auto& error : bound.diagnostics) {
-    append(error, "Previous declaration is here.");
+    const bool unresolved_register =
+        error.kind == binding::BindDiagnosticKind::UnresolvedReference &&
+        unresolved_registers.contains(range_key(error.range));
+    append(error, "Previous declaration is here.",
+           unresolved_register ? "unresolved-register" : "");
   }
   for (const auto& error : declarations) {
     if (error.kind == DeclarationKind::InvalidArrayDimension ||
@@ -360,31 +380,14 @@ const binding::SymbolReference* referenceAt(const binding::SymbolTable& symbols,
   return reference == references.end() ? nullptr : &*reference;
 }
 
-/// Resolves a cursor on a register or branch-label reference in this snapshot.
-std::optional<ResolvedReference> findReference(const Document& document,
-                                               ptx_frontend::SourcePos source) {
-  const auto& symbols = document.symbols;
-  if (!symbols) {
-    return std::nullopt;
-  }
-
-  const auto* reference = referenceAt(*symbols, source);
-  if (!reference) {
-    return std::nullopt;
-  }
-  const auto& symbol = symbols->symbol(reference->target->symbol);
-  if (!isNavigable(symbol)) {
-    return std::nullopt;
-  }
-  return ResolvedReference{symbol, reference->range};
-}
-
 /// Selects a bound reference or a declaration at the cursor.
 std::optional<SymbolSelection> symbolAt(
     const binding::SymbolTable& symbols, ptx_frontend::SourcePos source,
-    bool include_module_data = false) {
+    bool include_module_symbols = false) {
   const auto supported = [&](const binding::Symbol& symbol) {
-    return isNavigable(symbol) || (include_module_data && isModuleData(symbols, symbol));
+    return isNavigable(symbol) ||
+           (include_module_symbols &&
+            (isModuleData(symbols, symbol) || deviceFunctionTarget(symbols, symbol)));
   };
   if (const auto* reference = referenceAt(symbols, source)) {
     const auto target = *reference->target;
@@ -416,17 +419,35 @@ std::vector<ptx_frontend::SourceRange> symbolOccurrences(
     const binding::SymbolTable& symbols, binding::SymbolLookup target,
     bool include_declaration) {
   std::vector<ptx_frontend::SourceRange> ranges;
-  if (include_declaration) {
-    const auto declarations = symbols.declarationOccurrences(target.symbol);
+  const auto* function = deviceFunctionTarget(symbols, symbols.symbol(target.symbol));
+  const auto matches = [&](binding::SymbolId id) {
+    return function ? deviceFunctionTarget(symbols, symbols.symbol(id)) == function
+                    : id == target.symbol;
+  };
+  const auto append_declarations = [&](binding::SymbolId id) {
+    const auto declarations = symbols.declarationOccurrences(id);
     if (declarations.empty()) {
-      ranges.push_back(symbols.symbol(target.symbol).declaration_range);
+      ranges.push_back(symbols.symbol(id).declaration_range);
     }
     for (const auto& declaration : declarations) {
       ranges.push_back(declaration.range);
     }
+  };
+  if (include_declaration) {
+    if (function) {
+      for (const auto& symbol : symbols.symbols()) {
+        if (matches(symbol.id)) {
+          append_declarations(symbol.id);
+        }
+      }
+    } else {
+      append_declarations(target.symbol);
+    }
   }
   for (const auto& reference : symbols.references()) {
-    if (reference.target && reference.target->symbol == target.symbol &&
+    if (reference.target &&
+        (!function || reference.kind == binding::ReferenceKind::CallTarget) &&
+        matches(reference.target->symbol) &&
         (!target.parameterized_index ||
          reference.target->parameterized_index == target.parameterized_index)) {
       ranges.push_back(reference.range);
@@ -700,12 +721,15 @@ lsp::TextDocumentSignatureHelpResult signatureHelp(const Document& document,
   return help;
 }
 
-/// Formats the bound label or register declaration for display.
+/// Formats a label, register or module storage declaration for display.
 std::string describeSymbol(const ptx_frontend::binding::Symbol& symbol) {
   if (symbol.kind == ptx_frontend::binding::SymbolKind::Label) {
     return symbol.name + ':';
   }
-  std::string declaration = ".reg ";
+  using StateSpace = ptx_frontend::base::DeclarationStateSpace;
+  const auto state = symbol.state_space;
+  std::string declaration = state == StateSpace::Global ? ".global " :
+                            state == StateSpace::Constant ? ".const " : ".reg ";
   if (symbol.vector_width) {
     declaration += ".v" + std::to_string(*symbol.vector_width) + ' ';
   }
@@ -718,6 +742,25 @@ std::string describeSymbol(const ptx_frontend::binding::Symbol& symbol) {
   }
   declaration += ';';
   return declaration;
+}
+
+/// The definition's signature takes precedence over any forward declaration.
+const FunctionDeclaration* functionDeclarationFor(
+    const Document& document, const binding::Symbol& symbol) {
+  const auto* target = deviceFunctionTarget(*document.symbols, symbol);
+  if (!target) {
+    return nullptr;
+  }
+  const auto entry = document.syntax.functions.find(target->id.value);
+  return entry == document.syntax.functions.end() ? nullptr : &entry->second;
+}
+
+std::string_view sourceText(const Document& document, ptx_frontend::SourceRange range) {
+  const auto offset = [&document](ptx_frontend::SourcePos position) {
+    return document.lines[position.line - 1].offset + position.column - 1;
+  };
+  const auto start = offset(range.start);
+  return std::string_view(document.text).substr(start, offset(range.end) - start);
 }
 
 /// Uses PTX code fences when the client requested Markdown hover content.
@@ -777,12 +820,31 @@ lsp::TextDocumentHoverResult findHover(const Document& document, lsp::Position p
     return makeHover(document, instruction->range,
                      describeInstruction(instruction->forms, kind), kind);
   }
-  const auto reference = findReference(document, *source);
+  if (!document.symbols) {
+    return nullptr;
+  }
+  const auto* reference = referenceAt(*document.symbols, *source);
   if (!reference) {
     return nullptr;
   }
+  const auto& symbol = document.symbols->symbol(reference->target->symbol);
+  if (reference->kind == binding::ReferenceKind::CallTarget) {
+    if (const auto* function = functionDeclarationFor(document, symbol)) {
+      return makeHover(document, reference->range, formatCode(function->signature.label, kind),
+                       kind);
+    }
+  }
+  if (isModuleData(*document.symbols, symbol)) {
+    const auto storage = document.syntax.module_storage.find(symbol.id.value);
+    if (storage != document.syntax.module_storage.end()) {
+      return makeHover(document, reference->range,
+                       formatCode(sourceText(document, storage->second), kind), kind);
+    }
+  } else if (!isNavigable(symbol)) {
+    return nullptr;
+  }
   return makeHover(document, reference->range,
-                   formatCode(describeSymbol(reference->symbol), kind), kind);
+                   formatCode(describeSymbol(symbol), kind), kind);
 }
 
 /// Builds a completion item that replaces the requested single-line range.
@@ -811,16 +873,33 @@ lsp::TextDocumentCompletionResult completeInstruction(const Document& document,
 
   lsp::Array<lsp::CompletionItem> items;
   const auto* target = completionTargetAt(document.completion_targets, *source);
+  if (const auto* component = std::get_if<RegisterComponentCompletion>(&*context)) {
+    const auto& table = document.symbols;
+    const auto range = toLspRange(document, component->range);
+    for (const auto name : completeRegisterComponents(table ? &*table : nullptr,
+                                                       *component, target)) {
+      items.push_back(completionItem(name, range, lsp::CompletionItemKind::Field));
+    }
+    if (items.empty()) {
+      return nullptr;
+    }
+    return items;
+  }
   if (const auto* symbol = std::get_if<SymbolCompletion>(&*context)) {
     const auto& table = document.symbols;
     const auto candidates = table ? completeSymbols(*table, *symbol) : SymbolCandidates{};
     const auto range = toLspRange(document, symbol->range);
-    const auto kind = symbol->kind == OperandSymbolKind::Register
-                          ? lsp::CompletionItemKind::Variable
-                          : lsp::CompletionItemKind::Reference;
+    const auto kind = symbol->kind == OperandSymbolKind::BranchLabel
+                          ? lsp::CompletionItemKind::Reference
+                          : lsp::CompletionItemKind::Variable;
     for (const auto& candidate : candidates.items) {
       auto item = completionItem(candidate.spelling, range, kind);
-      item.detail = describeSymbol(*candidate.declaration);
+      if (const auto* function = functionDeclarationFor(document, *candidate.declaration)) {
+        item.kind = lsp::CompletionItemKind::Function;
+        item.detail = function->signature.label;
+      } else {
+        item.detail = describeSymbol(*candidate.declaration);
+      }
       items.push_back(std::move(item));
     }
     if (symbol->kind == OperandSymbolKind::Register) {
@@ -872,11 +951,14 @@ lsp::TextDocumentCompletionResult completeInstruction(const Document& document,
 }  // namespace
 
 void registerDocumentHandlers(lsp::ServerEndpoint& endpoint,
-                              std::shared_ptr<const DocumentClientOptions> options) {
+                              std::shared_ptr<const DocumentClientOptions> options,
+                              Logger logger) {
+  namespace notifications = lsp::notifications;
+  namespace requests = lsp::requests;
   using Documents = std::unordered_map<lsp::DocumentUri, Document>;
   auto documents = std::make_shared<Documents>();
-  endpoint.onTextDocumentDidOpen(
-      [&endpoint, documents, options](lsp::DidOpenTextDocumentParams&& params) {
+  endpoint.onTextDocumentDidOpen(withRequestLogging<notifications::TextDocumentDidOpen>(
+      logger, [&endpoint, documents, options](lsp::DidOpenTextDocumentParams&& params) {
         auto& item = params.textDocument;
         if (item.languageId != "ptx" && !item.uri.path().ends_with(".ptx")) {
           return;
@@ -887,10 +969,10 @@ void registerDocumentHandlers(lsp::ServerEndpoint& endpoint,
           publishDiagnostics(endpoint, entry->first, entry->second,
                              options->diagnostic_related_information);
         }
-      });
+      }));
 
-  endpoint.onTextDocumentDidChange(
-      [&endpoint, documents, options](lsp::DidChangeTextDocumentParams&& params) {
+  endpoint.onTextDocumentDidChange(withRequestLogging<notifications::TextDocumentDidChange>(
+      logger, [&endpoint, documents, options](lsp::DidChangeTextDocumentParams&& params) {
         const auto& item = params.textDocument;
         auto entry = documents->find(item.uri);
         if (entry == documents->end() || item.version <= entry->second.version ||
@@ -906,19 +988,19 @@ void registerDocumentHandlers(lsp::ServerEndpoint& endpoint,
         entry->second = Document{std::move(change->text), item.version};
         publishDiagnostics(endpoint, entry->first, entry->second,
                            options->diagnostic_related_information);
-      });
+      }));
 
-  endpoint.onTextDocumentDidClose(
-      [&endpoint, documents](lsp::DidCloseTextDocumentParams&& params) {
+  endpoint.onTextDocumentDidClose(withRequestLogging<notifications::TextDocumentDidClose>(
+      logger, [&endpoint, documents](lsp::DidCloseTextDocumentParams&& params) {
         auto& uri = params.textDocument.uri;
         if (documents->erase(uri) != 0) {
           endpoint.textDocumentPublishDiagnostics(
               {.uri = std::move(uri), .diagnostics = {}});
         }
-      });
+      }));
 
-  endpoint.onTextDocumentDocumentSymbol(
-      [documents, options](lsp::DocumentSymbolParams&& params)
+  endpoint.onTextDocumentDocumentSymbol(withRequestLogging<requests::TextDocumentDocumentSymbol>(
+      logger, [documents, options](lsp::DocumentSymbolParams&& params)
           -> lsp::TextDocumentDocumentSymbolResult {
         const auto entry = documents->find(params.textDocument.uri);
         if (entry == documents->end()) {
@@ -936,20 +1018,20 @@ void registerDocumentHandlers(lsp::ServerEndpoint& endpoint,
           });
         }
         return symbols;
-      });
+      }));
 
-  endpoint.onTextDocumentDefinition(
-      [documents](lsp::DefinitionParams&& params)
+  endpoint.onTextDocumentDefinition(withRequestLogging<requests::TextDocumentDefinition>(
+      logger, [documents](lsp::DefinitionParams&& params)
           -> lsp::TextDocumentDefinitionResult {
         const auto entry = documents->find(params.textDocument.uri);
         if (entry == documents->end()) {
           return nullptr;
         }
         return findDefinition(entry->second, entry->first, params.position);
-      });
+      }));
 
-  endpoint.onTextDocumentReferences(
-      [documents](lsp::ReferenceParams&& params)
+  endpoint.onTextDocumentReferences(withRequestLogging<requests::TextDocumentReferences>(
+      logger, [documents](lsp::ReferenceParams&& params)
           -> lsp::TextDocumentReferencesResult {
         const auto entry = documents->find(params.textDocument.uri);
         if (entry == documents->end()) {
@@ -957,60 +1039,62 @@ void registerDocumentHandlers(lsp::ServerEndpoint& endpoint,
         }
         return findReferences(entry->second, entry->first, params.position,
                               params.context.includeDeclaration);
-      });
+      }));
 
   endpoint.onTextDocumentDocumentHighlight(
-      [documents](lsp::DocumentHighlightParams&& params)
-          -> lsp::TextDocumentDocumentHighlightResult {
-        const auto entry = documents->find(params.textDocument.uri);
-        if (entry == documents->end()) {
-          return nullptr;
-        }
-        return highlightSymbol(entry->second, params.position);
-      });
+      withRequestLogging<requests::TextDocumentDocumentHighlight>(
+          logger, [documents](lsp::DocumentHighlightParams&& params)
+                      -> lsp::TextDocumentDocumentHighlightResult {
+            const auto entry = documents->find(params.textDocument.uri);
+            if (entry == documents->end()) {
+              return nullptr;
+            }
+            return highlightSymbol(entry->second, params.position);
+          }));
 
-  endpoint.onTextDocumentFoldingRange(
-      [documents, options](lsp::FoldingRangeParams&& params)
+  endpoint.onTextDocumentFoldingRange(withRequestLogging<requests::TextDocumentFoldingRange>(
+      logger, [documents, options](lsp::FoldingRangeParams&& params)
           -> lsp::TextDocumentFoldingRangeResult {
         const auto entry = documents->find(params.textDocument.uri);
         if (entry == documents->end()) {
           return nullptr;
         }
         return foldingRanges(entry->second, options->line_folding_only);
-      });
+      }));
 
   endpoint.onTextDocumentSemanticTokensFull(
-      [documents](lsp::SemanticTokensParams&& params)
-          -> lsp::TextDocumentSemanticTokensFullResult {
-        const auto entry = documents->find(params.textDocument.uri);
-        if (entry == documents->end()) {
-          return nullptr;
-        }
-        return semanticTokens(entry->second);
-      });
+      withRequestLogging<requests::TextDocumentSemanticTokensFull>(
+          logger, [documents](lsp::SemanticTokensParams&& params)
+                      -> lsp::TextDocumentSemanticTokensFullResult {
+            const auto entry = documents->find(params.textDocument.uri);
+            if (entry == documents->end()) {
+              return nullptr;
+            }
+            return semanticTokens(entry->second);
+          }));
 
-  endpoint.onTextDocumentSignatureHelp(
-      [documents](lsp::SignatureHelpParams&& params)
+  endpoint.onTextDocumentSignatureHelp(withRequestLogging<requests::TextDocumentSignatureHelp>(
+      logger, [documents](lsp::SignatureHelpParams&& params)
           -> lsp::TextDocumentSignatureHelpResult {
         const auto entry = documents->find(params.textDocument.uri);
         if (entry == documents->end()) {
           return nullptr;
         }
         return signatureHelp(entry->second, params.position);
-      });
+      }));
 
-  endpoint.onTextDocumentPrepareRename(
-      [documents](lsp::PrepareRenameParams&& params)
+  endpoint.onTextDocumentPrepareRename(withRequestLogging<requests::TextDocumentPrepareRename>(
+      logger, [documents](lsp::PrepareRenameParams&& params)
           -> lsp::TextDocumentPrepareRenameResult {
         const auto entry = documents->find(params.textDocument.uri);
         if (entry == documents->end()) {
           return nullptr;
         }
         return prepareRename(entry->second, params.position);
-      });
+      }));
 
-  endpoint.onTextDocumentRename(
-      [documents, options](lsp::RenameParams&& params)
+  endpoint.onTextDocumentRename(withRequestLogging<requests::TextDocumentRename>(
+      logger, [documents, options](lsp::RenameParams&& params)
           -> lsp::TextDocumentRenameResult {
         const auto entry = documents->find(params.textDocument.uri);
         if (entry == documents->end()) {
@@ -1019,27 +1103,27 @@ void registerDocumentHandlers(lsp::ServerEndpoint& endpoint,
         }
         return renameSymbol(entry->second, entry->first, params.position,
                             params.newName, options->versioned_edits);
-      });
+      }));
 
-  endpoint.onTextDocumentCompletion(
-      [documents](lsp::CompletionParams&& params)
+  endpoint.onTextDocumentCompletion(withRequestLogging<requests::TextDocumentCompletion>(
+      logger, [documents](lsp::CompletionParams&& params)
           -> lsp::TextDocumentCompletionResult {
         const auto entry = documents->find(params.textDocument.uri);
         if (entry == documents->end()) {
           return nullptr;
         }
         return completeInstruction(entry->second, params.position);
-      });
+      }));
 
-  endpoint.onTextDocumentHover(
-      [documents, options = std::move(options)](lsp::HoverParams&& params)
+  endpoint.onTextDocumentHover(withRequestLogging<requests::TextDocumentHover>(
+      logger, [documents, options = std::move(options)](lsp::HoverParams&& params)
           -> lsp::TextDocumentHoverResult {
         const auto entry = documents->find(params.textDocument.uri);
         if (entry == documents->end()) {
           return nullptr;
         }
         return findHover(entry->second, params.position, options->hover_kind);
-      });
+      }));
 }
 
 }  // namespace plangd

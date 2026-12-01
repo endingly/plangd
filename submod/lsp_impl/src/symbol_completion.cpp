@@ -5,12 +5,15 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 #include <utility>
 
 #include <ptx_frontend/base/ptx_special_register.hpp>
 #include <ptx_frontend/binding/ptx_symbol_table.hpp>
 #include <ptx_frontend/resolved_ir/ptx_resolved_ir_foundation.hpp>
+
+#include "document_syntax.hpp"
 
 namespace plangd {
 namespace {
@@ -181,9 +184,10 @@ SymbolCandidates completeSymbols(const binding::SymbolTable& table,
           declaration.scope != function->id) {
         continue;
       }
-    } else if (declaration.state_space !=
-                   ptx_frontend::base::DeclarationStateSpace::Register ||
-               !std::ranges::contains(visible, declaration.scope)) {
+    } else if (!(completion.kind == OperandSymbolKind::CallTarget &&
+                 deviceFunctionTarget(table, declaration)) &&
+               (declaration.state_space != base::DeclarationStateSpace::Register ||
+                !std::ranges::contains(visible, declaration.scope))) {
       continue;
     }
 
@@ -237,6 +241,46 @@ std::vector<SpecialRegisterCandidate> completeSpecialRegisters(
     result.push_back({it->spelling, it->declaration});
   }
   return result;
+}
+
+std::vector<std::string_view> completeRegisterComponents(
+    const binding::SymbolTable* table, const RegisterComponentCompletion& completion,
+    const checker::TargetInfo* target) {
+  std::vector<std::string_view> components;
+  if (base::lookup(completion.name)) {
+    if (completion.writable) {
+      return components;
+    }
+    const auto stem = completion.name + '.';
+    for (const auto& candidate : completeSpecialRegisters(stem + completion.prefix, target)) {
+      components.push_back(candidate.spelling.substr(stem.size()));
+    }
+    return components;
+  }
+  const auto* scope = table ? scopeAt(*table, completion.instruction) : nullptr;
+  if (!scope) {
+    return components;
+  }
+  const auto lookup = table->lookup(scope->id, completion.name);
+  if (!lookup) {
+    return components;
+  }
+  const auto& symbol = table->symbol(lookup->symbol);
+  const auto width = symbol.vector_width.value_or(0);
+  if (symbol.state_space != base::DeclarationStateSpace::Register ||
+      (width != 2 && width != 4)) {
+    return components;
+  }
+  constexpr std::array<std::string_view, 4> coordinates{"x", "y", "z", "w"};
+  constexpr std::array<std::string_view, 4> colors{"r", "g", "b", "a"};
+  for (const auto& selectors : {coordinates, colors}) {
+    for (const auto name : std::span(selectors).first(width)) {
+      if (name.starts_with(completion.prefix)) {
+        components.push_back(name);
+      }
+    }
+  }
+  return components;
 }
 
 }  // namespace plangd
